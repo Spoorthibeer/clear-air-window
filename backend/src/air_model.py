@@ -336,6 +336,9 @@ def evaluate_ground_confidence(
             raw_conf = min(0.98, raw_conf + 0.08)
         if inversion_active and best_entry["age_hours"] > 2.0:
             raw_conf *= 0.85
+        # Do not rate >=2.5h stale telemetry as HIGH confidence even if next door
+        if best_entry["age_hours"] >= 2.5:
+            raw_conf = min(raw_conf, 0.70)
 
         confidence_score = round(max(0.12, min(0.98, raw_conf)), 2)
 
