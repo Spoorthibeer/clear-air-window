@@ -1,0 +1,2 @@
+# Uses Python 3.13 standard library + AWS Lambda preinstalled boto3
+# Keeping this empty enables zero-Docker `sam build` on Windows.

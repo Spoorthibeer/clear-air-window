@@ -1,0 +1,1 @@
+# Pure stdlib + AWS Lambda preinstalled boto3 (zero native build required)

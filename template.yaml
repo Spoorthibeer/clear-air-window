@@ -1,0 +1,275 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Clear Air Window — Serverless Indian Winter Air Quality Confidence & Practice Window Planner.
+  Deployed on AWS Free Tier: API Gateway HTTP API, Lambda (Python 3.13), EventBridge,
+  DynamoDB (with TTL), SNS email alerts, and S3 + CloudFront frontend hosting.
+
+Parameters:
+  WaqiToken:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional free WAQI API token for live CPCB reference station feeds.
+  OpenAqApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional free OpenAQ v3 API key for reference monitors.
+  DataGovInApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional free data.gov.in API key for official CPCB CAAQMS live feeds.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures:
+      - x86_64
+    MemorySize: 256
+    Environment:
+      Variables:
+        SNAPSHOTS_TABLE: !Ref SnapshotsTable
+        ALERTS_TABLE: !Ref AlertsTable
+        SNS_TOPIC_ARN: !Ref AlertsTopic
+        WAQI_TOKEN: !Ref WaqiToken
+        OPENAQ_API_KEY: !Ref OpenAqApiKey
+        DATA_GOV_IN_API_KEY: !Ref DataGovInApiKey
+
+Resources:
+  ClearAirHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+
+  SnapshotsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ground_id
+          AttributeType: S
+        - AttributeName: snapshot_ts
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ground_id
+          KeyType: HASH
+        - AttributeName: snapshot_ts
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: alert_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alert_id
+          KeyType: HASH
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Clear Air Window Alerts
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/src/
+      Handler: handlers.api_handler
+      Timeout: 20
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SnapshotsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sns:Subscribe
+              Resource: !Ref AlertsTopic
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /health
+            Method: GET
+        Grounds:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /grounds
+            Method: GET
+        Search:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /search
+            Method: GET
+        Compare:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /compare
+            Method: POST
+        Forecast:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /forecast
+            Method: GET
+        AlertsList:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /alerts
+            Method: GET
+        AlertsCreate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /alerts
+            Method: POST
+        AlertsDelete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /alerts/{id}
+            Method: DELETE
+        ManualIngest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ClearAirHttpApi
+            Path: /ingest
+            Method: POST
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/src/
+      Handler: handlers.ingest_handler
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SnapshotsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+      Events:
+        HalfHourlyRefresh:
+          Type: Schedule
+          Properties:
+            Schedule: rate(30 minutes)
+            Name: ClearAirHalfHourlyIngest
+            Description: Refreshes preset Indian sports grounds and evaluates SNS alert thresholds.
+            Enabled: true
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-frontend-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          ForwardedValues:
+            QueryString: false
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}'
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API Gateway base URL
+    Value: !Sub 'https://${ClearAirHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  FrontendUrl:
+    Description: CloudFront HTTPS URL for the web dashboard
+    Value: !Sub 'https://${FrontendDistribution.DomainName}'
+  FrontendBucketName:
+    Description: S3 bucket hosting the built frontend assets
+    Value: !Ref FrontendBucket
+  CloudFrontDistributionId:
+    Description: CloudFront Distribution ID for cache invalidation
+    Value: !Ref FrontendDistribution
+  SnsTopicArn:
+    Description: SNS topic ARN for clear-air threshold alerts
+    Value: !Ref AlertsTopic
+  SnapshotsTableName:
+    Description: DynamoDB table storing ground telemetry snapshots
+    Value: !Ref SnapshotsTable
+  AlertsTableName:
+    Description: DynamoDB table storing alert subscriptions
+    Value: !Ref AlertsTable
