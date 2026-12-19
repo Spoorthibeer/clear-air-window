@@ -10,9 +10,11 @@ $env:SAM_CLI_TELEMETRY = "0"
 
 Write-Host "==> 1. Running backend unit tests..." -ForegroundColor Cyan
 python -m unittest discover -s backend/tests -v
+if ($LASTEXITCODE -ne 0) { throw "Unit tests failed" }
 
 Write-Host "==> 2. Building AWS SAM application..." -ForegroundColor Cyan
 sam build
+if ($LASTEXITCODE -ne 0) { throw "sam build failed" }
 
 $overrides = @()
 if ($WaqiToken) { $overrides += "WaqiToken=$WaqiToken" }
@@ -24,13 +26,18 @@ if ($overrides.Count -gt 0) {
 } else {
     sam deploy --stack-name $StackName --region $Region --resolve-s3 --capabilities CAPABILITY_IAM --no-confirm-changeset --no-fail-on-empty-changeset
 }
+if ($LASTEXITCODE -ne 0) { throw "sam deploy failed" }
 
 Write-Host "==> 4. Reading CloudFormation outputs..." -ForegroundColor Cyan
+$samPython = "C:\Program Files\Amazon\AWSSAMCLI\runtime\python.exe"
+if (-not (Test-Path $samPython)) { $samPython = "python" }
+
 $outputsJson = sam list stack-outputs --stack-name $StackName --region $Region --output json | ConvertFrom-Json
 $apiUrl = ($outputsJson | Where-Object { $_.OutputKey -eq "ApiUrl" }).OutputValue
 $bucket = ($outputsJson | Where-Object { $_.OutputKey -eq "FrontendBucketName" }).OutputValue
-$distId = ($outputsJson | Where-Object { $_.OutputKey -eq "CloudFrontDistributionId" }).OutputValue
 $frontendUrl = ($outputsJson | Where-Object { $_.OutputKey -eq "FrontendUrl" }).OutputValue
+
+if (-not $apiUrl -or -not $bucket) { throw "Missing CloudFormation stack outputs" }
 
 Write-Host "API URL:      $apiUrl" -ForegroundColor Green
 Write-Host "Frontend URL: $frontendUrl" -ForegroundColor Green
@@ -39,12 +46,10 @@ Write-Host "==> 5. Building React frontend with VITE_API_URL=$apiUrl..." -Foregr
 Push-Location frontend
 $env:VITE_API_URL = $apiUrl
 npm run build
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "npm run build failed" }
 Pop-Location
 
 Write-Host "==> 6. Uploading frontend/dist to s3://$bucket ..." -ForegroundColor Cyan
-$samPython = "C:\Program Files\Amazon\AWSSAMCLI\runtime\python.exe"
-if (-not (Test-Path $samPython)) { $samPython = "python" }
-
 & $samPython -c @"
 import boto3, mimetypes, pathlib
 s3 = boto3.client('s3', region_name='$Region')
@@ -59,16 +64,6 @@ for p in root.rglob('*'):
         s3.upload_file(str(p), '$bucket', key, ExtraArgs={'ContentType': ctype or 'application/octet-stream'})
         print('Uploaded', key)
 "@
-
-Write-Host "==> 7. Invalidating CloudFront cache..." -ForegroundColor Cyan
-& $samPython -c @"
-import boto3, time
-cf = boto3.client('cloudfront', region_name='$Region')
-cf.create_invalidation(
-    DistributionId='$distId',
-    InvalidationBatch={'Paths': {'Quantity': 1, 'Items': ['/*']}, 'CallerReference': str(int(time.time()))}
-)
-print('CloudFront invalidation submitted.')
-"@
+if ($LASTEXITCODE -ne 0) { throw "S3 upload failed" }
 
 Write-Host "`nDone! Open your live app at: $frontendUrl" -ForegroundColor Green

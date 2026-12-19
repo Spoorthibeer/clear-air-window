@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any
 
@@ -468,12 +469,17 @@ def ingest_handler(event: dict[str, Any], context: Any = None, repo: Repository 
     evaluated_by_id: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
-    for ground in PRESET_GROUNDS:
-        try:
-            res = evaluate_single_ground(ground, repo=repo, force_refresh=True)
-            evaluated_by_id[ground["ground_id"]] = res
-        except Exception as exc:
-            errors.append(f"{ground['ground_id']}: {exc}")
+    def _fetch_one(ground: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        return ground["ground_id"], evaluate_single_ground(ground, repo=repo, force_refresh=True)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(_fetch_one, ground) for ground in PRESET_GROUNDS]
+        for fut in as_completed(futures):
+            try:
+                gid, res = fut.result()
+                evaluated_by_id[gid] = res
+            except Exception as exc:
+                errors.append(str(exc))
 
     triggered_alerts = _evaluate_alert_rules(repo, evaluated_by_id)
     return {

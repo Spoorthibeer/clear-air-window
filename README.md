@@ -17,7 +17,7 @@ During North Indian winter smog (Dec–Jan), coaches, campus cricket captains, a
    - **Amazon API Gateway (HTTP API)** serves `/health`, `/grounds`, `/search`, `/compare`, `/forecast`, `/alerts`.
    - **Amazon DynamoDB** stores ground snapshots (with 7-day TTL) and alert subscriptions.
    - **Amazon SNS** dispatches email alerts only when both NAQI threshold **and** confidence tier pass (preventing false alarms from stale monitors).
-   - **Amazon S3 + CloudFront (OAC)** hosts the React + Leaflet frontend over HTTPS.
+   - **Amazon S3 Static Website Hosting** serves the React + Leaflet frontend.
 
 ## Local Development
 ### Backend (Python 3.13)
